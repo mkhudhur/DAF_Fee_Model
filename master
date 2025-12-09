@@ -1,0 +1,214 @@
+import pandas as pd
+import math
+
+# =========================
+# Assumptions
+# =========================
+START_YEAR = 2026
+NUM_YEARS = 10
+
+initial_annual_contribution = 20_000_000   # 20m
+annual_contribution_growth = 0.50          # 50%
+annual_withdrawal_rate = 0.15              # 15% of AUM per year
+quarters_per_year = 4
+quarterly_withdrawal_rate = annual_withdrawal_rate / quarters_per_year
+
+# Endaoment fee tiers (based on rolling 4Q donation volume)
+# upper_bound is inclusive for that tier except for last None
+FEE_TIERS = [
+    (0, 15_000_000, 0.0027),
+    (15_000_000, 50_000_000, 0.0025),
+    (50_000_000, 100_000_000, 0.0023),
+    (100_000_000, math.inf, 0.0021),
+]
+
+# Minimum fee schedule (per quarter, starting Q2 2026)
+quarterly_min_start_amount = 20_000
+quarterly_min_step = 10_000   # for first 2 charged quarters
+quarterly_min_max = 40_000
+
+# Setup fee
+setup_fee_year = 2026
+setup_fee_amount = 70_000
+
+# Altruist economics
+altruist_daf_markup_rate = 0.003   # 30 bps on AUM
+altruist_roca_rate = 0.002         # 20 bps on AUM
+revenue_share = 0.0                # if you share any fee back to Endaoment
+
+
+# =========================
+# Helper functions
+# =========================
+def get_fee_rate(rolling_4q_donations: float) -> float:
+    """Return the per-dollar fee rate based on rolling 4-quarter donation volume."""
+    for lower, upper, rate in FEE_TIERS:
+        if lower < rolling_4q_donations <= upper:
+            return rate
+    # If for some reason donations are 0, return 0
+    return 0.0
+
+
+def get_quarterly_min_fee(charged_quarter_index: int) -> float:
+    """
+    charged_quarter_index: 0-based index of *charged* quarters only
+    (i.e., Q2 2026 = 0, Q3 2026 = 1, Q4 2026 = 2, Q1 2027 = 3, ...)
+    Returns the minimum fee for that charged quarter.
+    """
+    if charged_quarter_index < 0:
+        return 0.0
+
+    if charged_quarter_index == 0:
+        return quarterly_min_start_amount
+    elif charged_quarter_index == 1:
+        return quarterly_min_start_amount + quarterly_min_step
+    else:
+        # From 3rd charged quarter onward, capped at max
+        return quarterly_min_max
+
+
+# =========================
+# Build quarterly model
+# =========================
+rows = []
+
+aum_begin = 0.0
+annual_contribution = initial_annual_contribution
+rolling_donations = []  # keep last up-to-4 quarters
+
+charged_quarter_counter = -1  # will become 0 for Q2 2026
+
+for year_offset in range(NUM_YEARS):
+    year = START_YEAR + year_offset
+
+    # Determine this year's annual contribution
+    if year_offset == 0:
+        annual_contribution = initial_annual_contribution
+    else:
+        annual_contribution = annual_contribution * (1 + annual_contribution_growth)
+
+    quarterly_contribution = annual_contribution / quarters_per_year
+
+    for q in range(1, quarters_per_year + 1):
+        # Identify if this quarter is chargeable (fees start Q2 2026)
+        is_fee_quarter = not (year == 2026 and q == 1)
+
+        # Contribution this quarter
+        donations_q = quarterly_contribution
+
+        # Update rolling 4Q donation history
+        rolling_donations.append(donations_q)
+        if len(rolling_donations) > 4:
+            rolling_donations.pop(0)
+
+        rolling_4q_volume = sum(rolling_donations)
+
+        # Fee rate based on rolling 4Q
+        fee_rate = get_fee_rate(rolling_4q_volume)
+
+        # Variable fee = per-dollar fee on *this quarter's* donations
+        variable_fee_q = donations_q * fee_rate
+
+        # Minimum fee (only for charged quarters)
+        if is_fee_quarter:
+            charged_quarter_counter += 1
+            min_fee_q = get_quarterly_min_fee(charged_quarter_counter)
+        else:
+            min_fee_q = 0.0
+
+        # Final quarterly platform fee
+        platform_fee_q = max(variable_fee_q, min_fee_q)
+
+        # AUM math
+        withdrawals_q = aum_begin * quarterly_withdrawal_rate
+        aum_end = aum_begin - withdrawals_q + donations_q
+
+        # Altruist economics
+        markup_revenue_q = aum_begin * altruist_daf_markup_rate
+        roca_revenue_q = aum_begin * altruist_roca_rate
+        gross_revenue_q = markup_revenue_q + roca_revenue_q
+        net_revenue_q = gross_revenue_q * (1 - revenue_share)
+
+        # Setup fee only once, in 2026 (apply say in Q2 for modeling)
+        setup_fee_q = 0.0
+        if year == setup_fee_year and q == 2:  # you can move to Q1 if you prefer
+            setup_fee_q = setup_fee_amount
+
+        total_cost_q = platform_fee_q + setup_fee_q
+        net_contribution_q = net_revenue_q - total_cost_q
+
+        rows.append(
+            {
+                "Year": year,
+                "Quarter": q,
+                "DAF_AUM_Begin": aum_begin,
+                "Donations_Q": donations_q,
+                "Rolling_4Q_Donations": rolling_4q_volume,
+                "Fee_Rate": fee_rate,
+                "Variable_Fee_Q": variable_fee_q,
+                "Min_Fee_Q": min_fee_q,
+                "Platform_Fee_Q": platform_fee_q,
+                "Setup_Fee_Q": setup_fee_q,
+                "Total_Cost_Q": total_cost_q,
+                "AUM_End": aum_end,
+                "Markup_Revenue_Q": markup_revenue_q,
+                "ROCA_Revenue_Q": roca_revenue_q,
+                "Gross_Revenue_Q": gross_revenue_q,
+                "Net_Revenue_Q": net_revenue_q,
+                "Net_Contribution_Q": net_contribution_q,
+            }
+        )
+
+        # Next quarter starts with this ending AUM
+        aum_begin = aum_end
+
+# Quarterly results
+df_q = pd.DataFrame(rows)
+
+# =========================
+# Annual rollup
+# =========================
+annual = (
+    df_q.groupby("Year")
+    .agg(
+        {
+            "Donations_Q": "sum",
+            "Platform_Fee_Q": "sum",
+            "Setup_Fee_Q": "sum",
+            "Total_Cost_Q": "sum",
+            "Markup_Revenue_Q": "sum",
+            "ROCA_Revenue_Q": "sum",
+            "Gross_Revenue_Q": "sum",
+            "Net_Revenue_Q": "sum",
+            "Net_Contribution_Q": "sum",
+            "AUM_End": "last",
+        }
+    )
+    .reset_index()
+)
+
+annual = annual.rename(
+    columns={
+        "Donations_Q": "Annual_Donations",
+        "AUM_End": "DAF_AUM_End_of_Year",
+        "Net_Contribution_Q": "Net_Contribution_Annual",
+    }
+)
+
+# Add cumulative net
+annual["Cumulative_Net"] = annual["Net_Contribution_Annual"].cumsum()
+
+# =========================
+# Display / export
+# =========================
+pd.set_option("display.float_format", lambda x: f"{x:,.0f}")
+
+print("=== Quarterly Detail ===")
+print(df_q)
+
+print("\n=== Annual Summary ===")
+print(annual)
+
+# To export to CSV for Google Sheets:
+# df_q.to_csv("endaoment_quarterly_model.csv", index=False)
+# annual.to_csv("endaoment_annual_summary.csv", index=False)
